@@ -76,8 +76,8 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Cache native PatchTrail CLI binary on macOS
-      if: runner.os == 'macOS'
+    - name: Cache native PatchTrail CLI binary
+      if: runner.os == 'Linux' || runner.os == 'macOS'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/patchtrail-cli-cache/v${{ inputs.version }}
@@ -147,6 +147,27 @@ runs:
         workdir="$(python3 -c 'import os, pathlib; base = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve(); target = (base / os.environ["INPUT_WORKING_DIRECTORY"]).resolve(); assert target == base or base in target.parents, "working-directory must stay inside GITHUB_WORKSPACE"; print(target)')"
         rel_workdir="$(python3 -c 'import os, pathlib, sys; base = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve(); target = pathlib.Path(sys.argv[1]).resolve(); print("." if target == base else target.relative_to(base).as_posix())' "$workdir")"
 
+        submitted="false"
+        scan_code=""
+        mode="$INPUT_MODE"
+        if [[ "$mode" == "auto" ]]; then
+          if [[ -n "$INPUT_IMAGE" ]]; then
+            mode="image"
+          elif [[ -n "$INPUT_SBOM" || -n "$INPUT_ASSET" ]]; then
+            mode="sbom"
+          else
+            default_branch=""
+            if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]]; then
+              default_branch="$(python3 -c 'import json, sys; doc = json.load(open(sys.argv[1])); print((doc.get("repository") or {}).get("default_branch") or "")' "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
+            fi
+            if [[ "${GITHUB_REF_TYPE:-}" == "branch" && -z "${GITHUB_HEAD_REF:-}" && ( -z "${GITHUB_EVENT_NAME:-}" || "${GITHUB_EVENT_NAME}" == "push" ) && ( -z "$default_branch" || "${GITHUB_REF_NAME:-}" == "$default_branch" ) ]]; then
+              mode="ci"
+            else
+              mode="lockfiles"
+            fi
+          fi
+        fi
+
         execution_backend=""
         cli_bin=""
         container_image=""
@@ -155,8 +176,11 @@ runs:
           execution_backend="native"
           cli_bin="$PATCHTRAIL_CLI_BIN"
         else
+          # Use the bundled Docker image only for modes that require external scanners/catalog tools
+          # (scan, image). Repository/SBOM modes run the signed native binary directly so host git
+          # credentials (including actions/checkout v6 includeIf temp files) work seamlessly and fast.
           use_docker="false"
-          if [[ "${RUNNER_OS:-}" == "Linux" ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+          if [[ ( "$mode" == "image" || "$mode" == "scan" ) && "${RUNNER_OS:-}" == "Linux" ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
             use_docker="true"
           fi
           cache_dir="${RUNNER_TEMP}/patchtrail-cli-cache/v${INPUT_VERSION}"
@@ -282,7 +306,7 @@ runs:
 
         invoke_patchtrail() {
           if [[ "$execution_backend" == "native" ]]; then
-            GITHUB_WORKSPACE="$workdir" GITHUB_STEP_SUMMARY="$scratch_dir/summary.md" "$cli_bin" "$@"
+            (cd "$workdir" && GITHUB_WORKSPACE="$workdir" GITHUB_STEP_SUMMARY="$scratch_dir/summary.md" "$cli_bin" "$@")
           else
             container_workdir="/github/workspace"
             if [[ "$rel_workdir" != "." ]]; then
@@ -344,27 +368,6 @@ runs:
                 fh.write(f"status-url={doc['status_url']}\n")
         PY
         }
-
-        submitted="false"
-        scan_code=""
-        mode="$INPUT_MODE"
-        if [[ "$mode" == "auto" ]]; then
-          if [[ -n "$INPUT_IMAGE" ]]; then
-            mode="image"
-          elif [[ -n "$INPUT_SBOM" || -n "$INPUT_ASSET" ]]; then
-            mode="sbom"
-          else
-            default_branch=""
-            if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]]; then
-              default_branch="$(python3 -c 'import json, sys; doc = json.load(open(sys.argv[1])); print((doc.get("repository") or {}).get("default_branch") or "")' "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
-            fi
-            if [[ "${GITHUB_REF_TYPE:-}" == "branch" && -z "${GITHUB_HEAD_REF:-}" && ( -z "${GITHUB_EVENT_NAME:-}" || "${GITHUB_EVENT_NAME}" == "push" ) && ( -z "$default_branch" || "${GITHUB_REF_NAME:-}" == "$default_branch" ) ]]; then
-              mode="ci"
-            else
-              mode="lockfiles"
-            fi
-          fi
-        fi
 
         case "$mode" in
           ci)
