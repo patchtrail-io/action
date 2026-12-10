@@ -233,7 +233,7 @@ runs:
             if actual_version != f"patchtrail {version}":
                 raise SystemExit(f"Unexpected runtime CLI version: {actual_version}")
         PY
-)"
+        )"
           fi
           if [[ "$use_docker" == "true" ]]; then
             container_image="$resolved_ref"
