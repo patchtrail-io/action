@@ -39,6 +39,9 @@ inputs:
   label:
     description: "Optional display label when publishing a build."
     required: false
+  commit:
+    description: "Optional full lowercase Git commit SHA override for image or sbom mode (defaults to GITHUB_SHA)."
+    required: false
   working-directory:
     description: "Repository checkout directory relative to GITHUB_WORKSPACE."
     required: false
@@ -128,6 +131,7 @@ runs:
         INPUT_ATTESTATION: ${{ inputs.attestation }}
         INPUT_PUBLISH: ${{ inputs.publish }}
         INPUT_LABEL: ${{ inputs.label }}
+        INPUT_COMMIT: ${{ inputs.commit }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_DOWNLOAD_DATABASES: ${{ inputs.download-databases }}
@@ -318,6 +322,8 @@ runs:
               -v "$GITHUB_WORKSPACE:/github/workspace"
               -v "$scratch_dir:/tmp/patchtrail-action"
               -w "$container_workdir"
+              -e "TMPDIR=/tmp/patchtrail-action"
+              -e "HOME=/tmp/patchtrail-action"
               -e GITHUB_ACTIONS=true
               -e GITHUB_SERVER_URL
               -e GITHUB_REPOSITORY
@@ -421,6 +427,9 @@ runs:
             if [[ -n "$INPUT_ATTESTATION" ]]; then
               cmd_args+=(--attestation "$INPUT_ATTESTATION")
             fi
+            if [[ -n "${INPUT_COMMIT:-}" ]]; then
+              cmd_args+=(--commit "$INPUT_COMMIT")
+            fi
             out="$(invoke_patchtrail "${cmd_args[@]}")"
             printf '%s\n' "$out"
             record_receipt "$out"
@@ -471,6 +480,9 @@ runs:
             fi
             if [[ -n "$INPUT_ATTESTATION" ]]; then
               cmd_args+=(--attestation "$INPUT_ATTESTATION")
+            fi
+            if [[ -n "${INPUT_COMMIT:-}" ]]; then
+              cmd_args+=(--commit "$INPUT_COMMIT")
             fi
             out="$(invoke_patchtrail "${cmd_args[@]}")"
             printf '%s\n' "$out"
