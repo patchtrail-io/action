@@ -1,0 +1,485 @@
+name: "PatchTrail Security"
+description: "Zero-config dependency inventory, lockfile submission, container image cataloging, and offline OSV vulnerability scanning"
+author: "PatchTrail"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  api-key:
+    description: "PatchTrail API key (or set PATCHTRAIL_API_KEY in env). Required for inventory/build submissions; not required for standalone scan mode."
+    required: false
+  mode:
+    description: "Execution mode: auto (default-branch head assessment on push to default branch, lockfile/SBOM submission on branches & PRs), ci, lockfiles, sbom, image, or scan."
+    required: false
+    default: "auto"
+  server:
+    description: "PatchTrail API origin."
+    required: false
+    default: "https://api.patchtrail.io"
+  team:
+    description: "Optional PatchTrail team ID when using a multi-team personal key."
+    required: false
+  asset:
+    description: "CI asset ID (required for sbom and image modes; optional in auto mode to also submit multi-ecosystem CycloneDX inventory)."
+    required: false
+  image:
+    description: "Verified platform image manifest (registry/repository@sha256:...) for image mode."
+    required: false
+  sbom:
+    description: "Explicit CycloneDX or SPDX JSON report path for sbom or scan mode."
+    required: false
+  attestation:
+    description: "Optional signed DSSE provenance envelope path for image or sbom mode."
+    required: false
+  publish:
+    description: "Publish and auto-enroll an image build source (true/false)."
+    required: false
+    default: "false"
+  label:
+    description: "Optional display label when publishing a build."
+    required: false
+  working-directory:
+    description: "Repository checkout directory relative to GITHUB_WORKSPACE."
+    required: false
+    default: "."
+  fail-on:
+    description: "Fail workflow when vulnerabilities meet threshold in scan mode: findings (default), never, low, medium, high, or critical."
+    required: false
+    default: "findings"
+  download-databases:
+    description: "Allow OSV-Scanner to download or refresh public ecosystem databases in scan mode (true/false)."
+    required: false
+    default: "true"
+  version:
+    description: "Pinned PatchTrail CLI release version."
+    required: false
+    default: "0.1.12" # patchtrail-cli-version
+
+outputs:
+  receipt-id:
+    description: "Accepted PatchTrail operation or repository revision receipt UUID."
+    value: ${{ steps.run.outputs.receipt-id }}
+  receipt-status:
+    description: "Receipt status returned by PatchTrail."
+    value: ${{ steps.run.outputs.receipt-status }}
+  status-url:
+    description: "PatchTrail API status URL for the accepted submission."
+    value: ${{ steps.run.outputs.status-url }}
+  submitted-lockfiles:
+    description: "Whether repository lockfiles or synthesized CycloneDX inventory were submitted (true/false)."
+    value: ${{ steps.run.outputs.submitted-lockfiles }}
+  scan-exit-code:
+    description: "Exit code returned by patchtrail scan in scan mode."
+    value: ${{ steps.run.outputs.scan-exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cache native PatchTrail CLI binary on macOS
+      if: runner.os == 'macOS'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ runner.temp }}/patchtrail-cli-cache/v${{ inputs.version }}
+        key: patchtrail-cli-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.version }}
+
+    - name: Run PatchTrail Security
+      id: run
+      shell: bash
+      env:
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_SERVER: ${{ inputs.server }}
+        INPUT_TEAM: ${{ inputs.team }}
+        INPUT_ASSET: ${{ inputs.asset }}
+        INPUT_IMAGE: ${{ inputs.image }}
+        INPUT_SBOM: ${{ inputs.sbom }}
+        INPUT_ATTESTATION: ${{ inputs.attestation }}
+        INPUT_PUBLISH: ${{ inputs.publish }}
+        INPUT_LABEL: ${{ inputs.label }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_DOWNLOAD_DATABASES: ${{ inputs.download-databases }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! "$INPUT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+          echo "::error::Invalid PatchTrail CLI version: $INPUT_VERSION" >&2
+          exit 1
+        fi
+
+        if [[ -n "${INPUT_API_KEY:-}" ]]; then
+          export PATCHTRAIL_API_KEY="$INPUT_API_KEY"
+        fi
+
+        workdir="$(python3 -c 'import os, pathlib; base = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve(); target = (base / os.environ["INPUT_WORKING_DIRECTORY"]).resolve(); assert target == base or base in target.parents, "working-directory must stay inside GITHUB_WORKSPACE"; print(target)')"
+        rel_workdir="$(python3 -c 'import os, pathlib, sys; base = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve(); target = pathlib.Path(sys.argv[1]).resolve(); print("." if target == base else target.relative_to(base).as_posix())' "$workdir")"
+
+        execution_backend=""
+        cli_bin=""
+        container_image=""
+
+        if [[ -n "${PATCHTRAIL_CLI_BIN:-}" && -x "${PATCHTRAIL_CLI_BIN}" ]]; then
+          execution_backend="native"
+          cli_bin="$PATCHTRAIL_CLI_BIN"
+        else
+          use_docker="false"
+          if [[ "${RUNNER_OS:-}" == "Linux" ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            use_docker="true"
+          fi
+          cache_dir="${RUNNER_TEMP}/patchtrail-cli-cache/v${INPUT_VERSION}"
+          cli_bin="${cache_dir}/patchtrail"
+          if [[ "$use_docker" == "true" || ! -x "$cli_bin" ]]; then
+            mkdir -p "$cache_dir"
+            resolved_ref="$(python3 - "$INPUT_VERSION" "$cli_bin" "$use_docker" <<'PY'
+        import base64
+        from datetime import datetime, timezone
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import platform
+        import subprocess
+        import sys
+        import tempfile
+        import urllib.request
+
+        version, destination, use_docker = sys.argv[1], Path(sys.argv[2]), sys.argv[3] == "true"
+        os_name = {"linux": "linux", "darwin": "darwin"}.get(sys.platform)
+        arch_name = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
+        target = f"{os_name}/{arch_name}"
+        if not use_docker and target not in {"linux/amd64", "linux/arm64", "darwin/arm64"}:
+            raise SystemExit(f"Unsupported runner platform: {target}")
+
+        with urllib.request.urlopen("https://ghcr.io/token?scope=repository:patchtrail-io/cli:pull", timeout=15) as resp:
+            token = json.load(resp)["token"]
+
+        def ghcr_get(path, accept):
+            req = urllib.request.Request(
+                f"https://ghcr.io/v2/patchtrail-io/cli/{path}",
+                headers={"Authorization": f"Bearer {token}", "Accept": accept},
+            )
+            with urllib.request.urlopen(req, timeout=30) as response:
+                return response.read()
+
+        oci_manifest = "application/vnd.oci.image.manifest.v1+json"
+        rel_manifest = json.loads(ghcr_get(f"manifests/v{version}-release", oci_manifest))
+        layers = {layer["mediaType"]: layer for layer in rel_manifest["layers"]}
+        manifest_desc = layers["application/vnd.patchtrail.release-manifest.v1+json"]
+        sig_desc = layers["application/vnd.patchtrail.ml-dsa-65-signature.v1"]
+
+        rel_bytes = ghcr_get(f"blobs/{manifest_desc['digest']}", "application/octet-stream")
+        sig_bytes = ghcr_get(f"blobs/{sig_desc['digest']}", "application/octet-stream")
+        if "sha256:" + hashlib.sha256(rel_bytes).hexdigest() != manifest_desc["digest"]:
+            raise SystemExit("Release manifest digest mismatch")
+        if "sha256:" + hashlib.sha256(sig_bytes).hexdigest() != sig_desc["digest"] or len(sig_bytes) != 3309:
+            raise SystemExit("Release ML-DSA-65 signature digest or length mismatch")
+
+        DEFAULT_PUBLIC_KEY = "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"
+        pinned_key = os.environ.get("PATCHTRAIL_COMPONENT_RELEASE_PUBLIC_KEY", "").strip() or DEFAULT_PUBLIC_KEY
+        if not pinned_key:
+            raise SystemExit("Missing ML-DSA-65 release verification public key")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "release.json").write_bytes(rel_bytes)
+            (tmp_path / "release.json.sig").write_bytes(sig_bytes)
+            verify_env = os.environ.copy()
+            verify_env["PATCHTRAIL_COMPONENT_RELEASE_PUBLIC_KEY"] = pinned_key
+            verify_js = (
+                "import { createPublicKey, verify } from 'node:crypto';"
+                "import { readFileSync } from 'node:fs';"
+                "const [m, s] = process.argv.slice(1);"
+                "const prefix = Buffer.from('308207b2300b0609608648016503040312038207a100', 'hex');"
+                "const raw = Buffer.from(process.env.PATCHTRAIL_COMPONENT_RELEASE_PUBLIC_KEY, 'base64');"
+                "if (raw.length !== 1952) process.exit(1);"
+                "const pub = createPublicKey({ key: Buffer.concat([prefix, raw]), type: 'spki', format: 'der' });"
+                "const ctx = Buffer.from('patchtrail-component-release-mldsa65-v1\\0', 'ascii');"
+                "if (!verify(null, readFileSync(m), { key: pub, context: ctx }, readFileSync(s))) process.exit(1);"
+            )
+            subprocess.run(["node", "--input-type=module", "-e", verify_js,
+                            str(tmp_path / "release.json"), str(tmp_path / "release.json.sig")],
+                           env=verify_env, check=True)
+
+        release_doc = json.loads(rel_bytes)
+        if release_doc.get("component") != "cli" or release_doc.get("version") != version:
+            raise SystemExit("Release manifest component or version mismatch")
+        expires = datetime.fromisoformat(release_doc["expires_at"].replace("Z", "+00:00"))
+        if expires <= datetime.now(timezone.utc):
+            raise SystemExit("Release manifest has expired")
+
+        if use_docker:
+            images = [a["reference"] for a in release_doc["artifacts"] if a["kind"] == "image" and a["target"] == "linux/any"]
+            if len(images) != 1 or "@sha256:" not in images[0]:
+                raise SystemExit("No signed container image digest found in release manifest")
+            print(images[0])
+        else:
+            matches = [a["reference"] for a in release_doc["artifacts"] if a["kind"] == "executable" and a["target"] == target]
+            if len(matches) != 1:
+                raise SystemExit(f"No executable artifact found for {target}")
+            _, _, exe_manifest_digest = matches[0].partition("@")
+            exe_manifest_bytes = ghcr_get(f"manifests/{exe_manifest_digest}", oci_manifest)
+            if "sha256:" + hashlib.sha256(exe_manifest_bytes).hexdigest() != exe_manifest_digest:
+                raise SystemExit("Executable manifest digest mismatch")
+            exe_manifest = json.loads(exe_manifest_bytes)
+            [exe_layer] = exe_manifest["layers"]
+            exe_bytes = ghcr_get(f"blobs/{exe_layer['digest']}", "application/octet-stream")
+            if "sha256:" + hashlib.sha256(exe_bytes).hexdigest() != exe_layer["digest"]:
+                raise SystemExit("Executable binary digest mismatch")
+
+            destination.write_bytes(exe_bytes)
+            destination.chmod(0o755)
+            actual_version = subprocess.check_output([str(destination), "--version"], text=True).strip()
+            if actual_version != f"patchtrail {version}":
+                raise SystemExit(f"Unexpected runtime CLI version: {actual_version}")
+        PY
+)"
+          fi
+          if [[ "$use_docker" == "true" ]]; then
+            container_image="$resolved_ref"
+            docker pull --quiet "$container_image" >/dev/null
+            execution_backend="docker"
+          else
+            execution_backend="native"
+          fi
+        fi
+
+        scratch_dir="$(mktemp -d "${RUNNER_TEMP}/patchtrail-action.XXXXXX")"
+        trap 'rm -rf "$scratch_dir"' EXIT
+        touch "$scratch_dir/summary.md"
+
+        invoke_patchtrail() {
+          if [[ "$execution_backend" == "native" ]]; then
+            GITHUB_WORKSPACE="$workdir" GITHUB_STEP_SUMMARY="$scratch_dir/summary.md" "$cli_bin" "$@"
+          else
+            container_workdir="/github/workspace"
+            if [[ "$rel_workdir" != "." ]]; then
+              container_workdir="/github/workspace/$rel_workdir"
+            fi
+            docker_args=(
+              run --rm
+              --user "$(id -u):$(id -g)"
+              -v "$GITHUB_WORKSPACE:/github/workspace"
+              -v "$scratch_dir:/tmp/patchtrail-action"
+              -w "$container_workdir"
+              -e GITHUB_ACTIONS=true
+              -e GITHUB_SERVER_URL
+              -e GITHUB_REPOSITORY
+              -e GITHUB_SHA
+              -e GITHUB_REF_TYPE
+              -e GITHUB_REF_NAME
+              -e GITHUB_HEAD_REF
+              -e GITHUB_WORKFLOW
+              -e GITHUB_RUN_ID
+              -e GITHUB_EVENT_NAME
+              -e "GITHUB_WORKSPACE=$container_workdir"
+              -e "GITHUB_STEP_SUMMARY=/tmp/patchtrail-action/summary.md"
+              -e PATCHTRAIL_API_KEY
+              -e HTTPS_PROXY
+              -e https_proxy
+              -e ALL_PROXY
+              -e all_proxy
+              -e NO_PROXY
+              -e no_proxy
+              -e PATCHTRAIL_NO_PROXY
+            )
+            if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]]; then
+              cp "$GITHUB_EVENT_PATH" "$scratch_dir/event.json"
+              docker_args+=(-e "GITHUB_EVENT_PATH=/tmp/patchtrail-action/event.json")
+            fi
+            if [[ -n "${PATCHTRAIL_CA_FILE:-}" && -f "${PATCHTRAIL_CA_FILE}" ]]; then
+              cp "$PATCHTRAIL_CA_FILE" "$scratch_dir/ca.pem"
+              docker_args+=(-e "PATCHTRAIL_CA_FILE=/tmp/patchtrail-action/ca.pem")
+            fi
+            docker "${docker_args[@]}" "$container_image" "$@"
+          fi
+        }
+
+        record_receipt() {
+          local payload="$1"
+          python3 - "$payload" "$GITHUB_OUTPUT" <<'PY'
+        import json, pathlib, sys
+        raw, out_path = sys.argv[1].strip(), pathlib.Path(sys.argv[2])
+        if not raw:
+            sys.exit(0)
+        doc = json.loads(raw.splitlines()[-1])
+        with out_path.open("a", encoding="utf-8") as fh:
+            if "id" in doc:
+                fh.write(f"receipt-id={doc['id']}\n")
+            if "status" in doc:
+                fh.write(f"receipt-status={doc['status']}\n")
+            if "status_url" in doc:
+                fh.write(f"status-url={doc['status_url']}\n")
+        PY
+        }
+
+        submitted="false"
+        scan_code=""
+        mode="$INPUT_MODE"
+        if [[ "$mode" == "auto" ]]; then
+          if [[ -n "$INPUT_IMAGE" ]]; then
+            mode="image"
+          elif [[ -n "$INPUT_SBOM" || -n "$INPUT_ASSET" ]]; then
+            mode="sbom"
+          else
+            default_branch=""
+            if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]]; then
+              default_branch="$(python3 -c 'import json, sys; doc = json.load(open(sys.argv[1])); print((doc.get("repository") or {}).get("default_branch") or "")' "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
+            fi
+            if [[ "${GITHUB_REF_TYPE:-}" == "branch" && -z "${GITHUB_HEAD_REF:-}" && ( -z "${GITHUB_EVENT_NAME:-}" || "${GITHUB_EVENT_NAME}" == "push" ) && ( -z "$default_branch" || "${GITHUB_REF_NAME:-}" == "$default_branch" ) ]]; then
+              mode="ci"
+            else
+              mode="lockfiles"
+            fi
+          fi
+        fi
+
+        case "$mode" in
+          ci)
+            if [[ -z "${PATCHTRAIL_API_KEY:-}" ]]; then
+              echo "::error::Provide input 'api-key' or set PATCHTRAIL_API_KEY for mode '$mode'" >&2
+              exit 1
+            fi
+            cmd_args=(ci --server "$INPUT_SERVER")
+            if [[ -n "$INPUT_TEAM" ]]; then
+              cmd_args+=(--team "$INPUT_TEAM")
+            fi
+            out="$(invoke_patchtrail "${cmd_args[@]}")"
+            printf '%s\n' "$out"
+            record_receipt "$out"
+            if [[ -n "$out" ]]; then
+              submitted="true"
+            fi
+            ;;
+
+          lockfiles)
+            if [[ -z "${PATCHTRAIL_API_KEY:-}" ]]; then
+              echo "::error::Provide input 'api-key' or set PATCHTRAIL_API_KEY for mode 'lockfiles'" >&2
+              exit 1
+            fi
+            cmd_args=(ci submit-lockfiles --server "$INPUT_SERVER")
+            if [[ -n "$INPUT_TEAM" ]]; then
+              cmd_args+=(--team "$INPUT_TEAM")
+            fi
+            out="$(invoke_patchtrail "${cmd_args[@]}")"
+            printf '%s\n' "$out"
+            record_receipt "$out"
+            submitted="true"
+            ;;
+
+          sbom)
+            if [[ -z "${PATCHTRAIL_API_KEY:-}" ]]; then
+              echo "::error::Provide input 'api-key' or set PATCHTRAIL_API_KEY for mode 'sbom'" >&2
+              exit 1
+            fi
+            if [[ -z "$INPUT_ASSET" ]]; then
+              echo "::error::Provide input 'asset' when running mode 'sbom'" >&2
+              exit 1
+            fi
+            cmd_args=(ci submit --server "$INPUT_SERVER" --asset "$INPUT_ASSET")
+            if [[ -n "$INPUT_TEAM" ]]; then
+              cmd_args+=(--team "$INPUT_TEAM")
+            fi
+            if [[ -n "$INPUT_SBOM" ]]; then
+              cmd_args+=(--report "$INPUT_SBOM")
+            fi
+            if [[ -n "$INPUT_ATTESTATION" ]]; then
+              cmd_args+=(--attestation "$INPUT_ATTESTATION")
+            fi
+            out="$(invoke_patchtrail "${cmd_args[@]}")"
+            printf '%s\n' "$out"
+            record_receipt "$out"
+            submitted="true"
+            ;;
+
+          image)
+            if [[ -z "${PATCHTRAIL_API_KEY:-}" ]]; then
+              echo "::error::Provide input 'api-key' or set PATCHTRAIL_API_KEY for mode 'image'" >&2
+              exit 1
+            fi
+            if [[ -z "$INPUT_IMAGE" || -z "$INPUT_ASSET" ]]; then
+              echo "::error::Provide both 'image' (registry/repo@sha256:...) and 'asset' for mode 'image'" >&2
+              exit 1
+            fi
+            if [[ "$INPUT_IMAGE" != *@sha256:* ]]; then
+              echo "::error::Input 'image' must include an @sha256:... manifest digest" >&2
+              exit 1
+            fi
+            image_digest="sha256:${INPUT_IMAGE##*@sha256:}"
+            if [[ "$execution_backend" == "docker" ]]; then
+              catalog_path="/tmp/patchtrail-action/image.cdx.json"
+            else
+              catalog_path="$scratch_dir/image.cdx.json"
+            fi
+            catalog_args=(ci catalog-image --image "$INPUT_IMAGE" --output "$catalog_path")
+            host_docker_dir="${DOCKER_CONFIG:-$HOME/.docker}"
+            if [[ -f "$host_docker_dir/config.json" ]]; then
+              if [[ "$execution_backend" == "docker" ]]; then
+                mkdir -p "$scratch_dir/docker"
+                cp "$host_docker_dir/config.json" "$scratch_dir/docker/config.json"
+                chmod 0600 "$scratch_dir/docker/config.json"
+                catalog_args+=(--registry-config "/tmp/patchtrail-action/docker")
+              else
+                catalog_args+=(--registry-config "$host_docker_dir")
+              fi
+            fi
+            invoke_patchtrail "${catalog_args[@]}"
+            cmd_args=(ci submit --server "$INPUT_SERVER" --asset "$INPUT_ASSET" --image-digest "$image_digest" --report "$catalog_path")
+            if [[ -n "$INPUT_TEAM" ]]; then
+              cmd_args+=(--team "$INPUT_TEAM")
+            fi
+            if [[ "$INPUT_PUBLISH" == "true" ]]; then
+              cmd_args+=(--publish)
+            fi
+            if [[ -n "$INPUT_LABEL" ]]; then
+              cmd_args+=(--label "$INPUT_LABEL")
+            fi
+            if [[ -n "$INPUT_ATTESTATION" ]]; then
+              cmd_args+=(--attestation "$INPUT_ATTESTATION")
+            fi
+            out="$(invoke_patchtrail "${cmd_args[@]}")"
+            printf '%s\n' "$out"
+            record_receipt "$out"
+            submitted="true"
+            ;;
+
+          scan)
+            cmd_args=(scan)
+            if [[ -n "$INPUT_SBOM" ]]; then
+              cmd_args+=(--sbom "$INPUT_SBOM")
+            else
+              cmd_args+=(-r .)
+            fi
+            if [[ "$INPUT_DOWNLOAD_DATABASES" == "true" ]]; then
+              cmd_args+=(--download-databases)
+            fi
+            if [[ -n "${INPUT_FAIL_ON:-}" && "$INPUT_FAIL_ON" != "findings" && "$INPUT_FAIL_ON" != "never" ]]; then
+              cmd_args+=(--fail-on "$INPUT_FAIL_ON")
+            fi
+            set +e
+            invoke_patchtrail "${cmd_args[@]}"
+            rc=$?
+            set -e
+            scan_code="$rc"
+            if [[ "$rc" -eq 1 && "$INPUT_FAIL_ON" == "never" ]]; then
+              rc=0
+            fi
+            if [[ "$rc" -ne 0 ]]; then
+              printf 'submitted-lockfiles=%s\nscan-exit-code=%s\n' "$submitted" "$scan_code" >> "$GITHUB_OUTPUT"
+              if [[ -s "$scratch_dir/summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                cat "$scratch_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              exit "$rc"
+            fi
+            ;;
+
+          *)
+            echo "::error::Unsupported mode '$mode'. Expected auto, ci, lockfiles, sbom, image, or scan." >&2
+            exit 1
+            ;;
+        esac
+
+        printf 'submitted-lockfiles=%s\nscan-exit-code=%s\n' "$submitted" "$scan_code" >> "$GITHUB_OUTPUT"
+        if [[ -s "$scratch_dir/summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat "$scratch_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
