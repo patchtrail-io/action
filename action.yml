@@ -83,10 +83,41 @@ runs:
         path: ${{ runner.temp }}/patchtrail-cli-cache/v${{ inputs.version }}
         key: patchtrail-cli-${{ runner.os }}-${{ runner.arch }}-v${{ inputs.version }}
 
+    - name: Locate Node 24+ runtime for release signature verification
+      id: verifier-node
+      shell: bash
+      run: |
+        set -euo pipefail
+        supports_mldsa() {
+          local candidate="$1"
+          [[ -x "$candidate" ]] || return 1
+          "$candidate" -e 'const [maj, min] = (process.versions.openssl || "0.0").split(".").map(Number); process.exit((maj * 100 + min) >= 305 ? 0 : 1);' >/dev/null 2>&1
+        }
+        found=""
+        if current_node="$(command -v node 2>/dev/null || true)" && [[ -n "$current_node" ]] && supports_mldsa "$current_node"; then
+          found="$current_node"
+        else
+          for candidate in /opt/hostedtoolcache/node/2[4-9].*/*/bin/node "${RUNNER_TOOL_CACHE:-/nonexistent}"/node/2[4-9].*/*/bin/node; do
+            if supports_mldsa "$candidate"; then
+              found="$candidate"
+              break
+            fi
+          done
+        fi
+        printf 'node_bin=%s\n' "$found" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Node 24 for release signature verification
+      if: steps.verifier-node.outputs.node_bin == ''
+      uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+      with:
+        node-version: "24"
+        package-manager-cache: false
+
     - name: Run PatchTrail Security
       id: run
       shell: bash
       env:
+        VERIFY_NODE_BIN: ${{ steps.verifier-node.outputs.node_bin }}
         INPUT_API_KEY: ${{ inputs.api-key }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_SERVER: ${{ inputs.server }}
@@ -197,7 +228,8 @@ runs:
                 "const ctx = Buffer.from('patchtrail-component-release-mldsa65-v1\\0', 'ascii');"
                 "if (!verify(null, readFileSync(m), { key: pub, context: ctx }, readFileSync(s))) process.exit(1);"
             )
-            subprocess.run(["node", "--input-type=module", "-e", verify_js,
+            node_bin = os.environ.get("VERIFY_NODE_BIN", "").strip() or "node"
+            subprocess.run([node_bin, "--input-type=module", "-e", verify_js,
                             str(tmp_path / "release.json"), str(tmp_path / "release.json.sig")],
                            env=verify_env, check=True)
 
