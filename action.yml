@@ -91,7 +91,7 @@ runs:
         supports_mldsa() {
           local candidate="$1"
           [[ -x "$candidate" ]] || return 1
-          "$candidate" -e 'const [maj, min] = (process.versions.openssl || "0.0").split(".").map(Number); process.exit((maj * 100 + min) >= 305 ? 0 : 1);' >/dev/null 2>&1
+          "$candidate" -e 'const { generateKeyPairSync, sign, verify } = require("node:crypto"); const { publicKey, privateKey } = generateKeyPairSync("ml-dsa-65"); const ctx = Buffer.from([112, 114, 111, 98, 101, 0]); const sig = sign(null, Buffer.from("ok"), { key: privateKey, context: ctx }); process.exit(verify(null, Buffer.from("ok"), { key: publicKey, context: ctx }, sig) ? 0 : 1);' >/dev/null 2>&1
         }
         found=""
         if current_node="$(command -v node 2>/dev/null || true)" && [[ -n "$current_node" ]] && supports_mldsa "$current_node"; then
@@ -225,8 +225,8 @@ runs:
                 "const raw = Buffer.from(process.env.PATCHTRAIL_COMPONENT_RELEASE_PUBLIC_KEY, 'base64');"
                 "if (raw.length !== 1952) process.exit(1);"
                 "const pub = createPublicKey({ key: Buffer.concat([prefix, raw]), type: 'spki', format: 'der' });"
-                "const ctx = Buffer.from('patchtrail-component-release-mldsa65-v1\\0', 'ascii');"
-                "if (!verify(null, readFileSync(m), { key: pub, context: ctx }, readFileSync(s))) process.exit(1);"
+                "const ctx = Buffer.concat([Buffer.from('patchtrail-component-release-mldsa65-v1', 'ascii'), Buffer.from([0])]);"
+                "if (!verify(null, readFileSync(m), { key: pub, context: ctx }, readFileSync(s))) { console.error('ML-DSA-65 signature verification failed'); process.exit(1); }"
             )
             node_bin = os.environ.get("VERIFY_NODE_BIN", "").strip() or "node"
             subprocess.run([node_bin, "--input-type=module", "-e", verify_js,
