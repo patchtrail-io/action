@@ -57,18 +57,18 @@ inputs:
   version:
     description: "Pinned PatchTrail CLI release version."
     required: false
-    default: "0.1.12" # patchtrail-cli-version
+    default: "0.1.13" # patchtrail-cli-version
 
 outputs:
-  receipt-id:
-    description: "Accepted PatchTrail operation or repository revision receipt UUID."
-    value: ${{ steps.run.outputs.receipt-id }}
-  receipt-status:
-    description: "Receipt status returned by PatchTrail."
-    value: ${{ steps.run.outputs.receipt-status }}
-  status-url:
-    description: "PatchTrail API status URL for the accepted submission."
-    value: ${{ steps.run.outputs.status-url }}
+  operation-id:
+    description: "Accepted operation UUID."
+    value: ${{ steps.run.outputs.operation-id }}
+  revision-id:
+    description: "Repository revision UUID for a lockfile upload."
+    value: ${{ steps.run.outputs.revision-id }}
+  snapshot-id:
+    description: "Inventory snapshot UUID when available at submission."
+    value: ${{ steps.run.outputs.snapshot-id }}
   submitted-lockfiles:
     description: "Whether repository lockfiles or synthesized CycloneDX inventory were submitted (true/false)."
     value: ${{ steps.run.outputs.submitted-lockfiles }}
@@ -366,12 +366,9 @@ runs:
             sys.exit(0)
         doc = json.loads(raw.splitlines()[-1])
         with out_path.open("a", encoding="utf-8") as fh:
-            if "id" in doc:
-                fh.write(f"receipt-id={doc['id']}\n")
-            if "status" in doc:
-                fh.write(f"receipt-status={doc['status']}\n")
-            if "status_url" in doc:
-                fh.write(f"status-url={doc['status_url']}\n")
+            for field in ("operation_id", "revision_id", "snapshot_id"):
+                if doc.get(field):
+                    fh.write(f"{field.replace('_', '-')}={doc[field]}\n")
         PY
         }
 
