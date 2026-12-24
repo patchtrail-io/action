@@ -57,7 +57,7 @@ inputs:
   version:
     description: "Pinned PatchTrail CLI release version."
     required: false
-    default: "0.1.17" # patchtrail-cli-version
+    default: "0.1.18" # patchtrail-cli-version
 
 outputs:
   operation-id:
@@ -195,6 +195,7 @@ runs:
         import base64
         from datetime import datetime, timezone
         import hashlib
+        import http.client
         import json
         import os
         from pathlib import Path
@@ -202,6 +203,8 @@ runs:
         import subprocess
         import sys
         import tempfile
+        import time
+        import urllib.error
         import urllib.request
 
         version, destination, use_docker = sys.argv[1], Path(sys.argv[2]), sys.argv[3] == "true"
@@ -211,16 +214,43 @@ runs:
         if not use_docker and target not in {"linux/amd64", "linux/arm64", "darwin/arm64"}:
             raise SystemExit(f"Unsupported runner platform: {target}")
 
-        with urllib.request.urlopen("https://ghcr.io/token?scope=repository:patchtrail-io/cli:pull", timeout=15) as resp:
-            token = json.load(resp)["token"]
+        TRANSIENT_HTTP_CODES = {408, 429, 502, 503, 504}
+        RETRY_BACKOFF_SECS = (0.5, 1.0, 2.0)
+
+        def urlopen_retry(req_or_url, timeout):
+            for attempt in range(len(RETRY_BACKOFF_SECS) + 1):
+                try:
+                    with urllib.request.urlopen(req_or_url, timeout=timeout) as response:
+                        return response.read()
+                except urllib.error.HTTPError as err:
+                    code = err.code
+                    err.close()
+                    if code not in TRANSIENT_HTTP_CODES or attempt >= len(RETRY_BACKOFF_SECS):
+                        raise
+                    print(
+                        f"Transient HTTP {code} from GHCR (attempt {attempt + 1}/{len(RETRY_BACKOFF_SECS) + 1}); retrying in {RETRY_BACKOFF_SECS[attempt]}s",
+                        file=sys.stderr,
+                    )
+                except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as err:
+                    if attempt >= len(RETRY_BACKOFF_SECS):
+                        raise
+                    detail = err.reason if isinstance(err, urllib.error.URLError) else err
+                    print(
+                        f"Transient network error from GHCR (attempt {attempt + 1}/{len(RETRY_BACKOFF_SECS) + 1}): {detail}; retrying in {RETRY_BACKOFF_SECS[attempt]}s",
+                        file=sys.stderr,
+                    )
+                time.sleep(RETRY_BACKOFF_SECS[attempt])
+
+        token = json.loads(
+            urlopen_retry("https://ghcr.io/token?scope=repository:patchtrail-io/cli:pull", timeout=15)
+        )["token"]
 
         def ghcr_get(path, accept):
             req = urllib.request.Request(
                 f"https://ghcr.io/v2/patchtrail-io/cli/{path}",
                 headers={"Authorization": f"Bearer {token}", "Accept": accept},
             )
-            with urllib.request.urlopen(req, timeout=30) as response:
-                return response.read()
+            return urlopen_retry(req, timeout=30)
 
         oci_manifest = "application/vnd.oci.image.manifest.v1+json"
         rel_manifest = json.loads(ghcr_get(f"manifests/v{version}-release", oci_manifest))
