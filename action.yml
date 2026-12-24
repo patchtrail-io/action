@@ -57,7 +57,7 @@ inputs:
   version:
     description: "Pinned PatchTrail CLI release version."
     required: false
-    default: "0.1.18" # patchtrail-cli-version
+    default: "0.1.19" # patchtrail-cli-version
 
 outputs:
   operation-id:
