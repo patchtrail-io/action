@@ -47,9 +47,9 @@ inputs:
     required: false
     default: "."
   fail-on:
-    description: "Fail workflow when vulnerabilities meet threshold in scan mode: findings (default), never, low, medium, high, or critical."
+    description: "Fail workflow when vulnerabilities meet threshold in scan mode: never (default), findings, low, medium, high, or critical."
     required: false
-    default: "findings"
+    default: "never"
   download-databases:
     description: "Allow OSV-Scanner to download or refresh public ecosystem databases in scan mode (true/false)."
     required: false
@@ -57,7 +57,7 @@ inputs:
   version:
     description: "Pinned PatchTrail CLI release version."
     required: false
-    default: "0.1.19" # patchtrail-cli-version
+    default: "0.1.20" # patchtrail-cli-version
 
 outputs:
   operation-id:
