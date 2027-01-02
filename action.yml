@@ -1,5 +1,5 @@
 name: "PatchTrail Security"
-description: "Zero-config dependency inventory, lockfile submission, container image cataloging, and offline OSV vulnerability scanning"
+description: "Block leaked secrets & scan lockfiles, SBOMs & images in CI; link builds to live Kubernetes & Linux runtime exposure"
 author: "PatchTrail"
 branding:
   icon: "shield"
@@ -10,7 +10,7 @@ inputs:
     description: "PatchTrail API key (or set PATCHTRAIL_API_KEY in env). Required for inventory/build submissions; not required for standalone scan mode."
     required: false
   mode:
-    description: "Execution mode: auto (default-branch head assessment on push to default branch, lockfile/SBOM submission on branches & PRs), ci, lockfiles, sbom, image, or scan."
+    description: "Execution mode: auto (default-branch head assessment on push to default branch, lockfile/SBOM submission on branches & PRs, with Secret Guard default-on), ci, lockfiles, sbom, image, scan, or secrets."
     required: false
     default: "auto"
   server:
@@ -57,7 +57,7 @@ inputs:
   version:
     description: "Pinned PatchTrail CLI release version."
     required: false
-    default: "0.1.22" # patchtrail-cli-version
+    default: "0.1.23" # patchtrail-cli-version
 
 outputs:
   operation-id:
@@ -335,7 +335,13 @@ runs:
         fi
 
         scratch_dir="$(mktemp -d "${RUNNER_TEMP}/patchtrail-action.XXXXXX")"
-        trap 'rm -rf "$scratch_dir"' EXIT
+        flush_summary_and_cleanup() {
+          if [[ -s "$scratch_dir/summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "$scratch_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          rm -rf "$scratch_dir"
+        }
+        trap 'flush_summary_and_cleanup' EXIT
         touch "$scratch_dir/summary.md"
 
         invoke_patchtrail() {
@@ -361,6 +367,7 @@ runs:
               -e GITHUB_REF_TYPE
               -e GITHUB_REF_NAME
               -e GITHUB_HEAD_REF
+              -e GITHUB_BASE_REF
               -e GITHUB_WORKFLOW
               -e GITHUB_RUN_ID
               -e GITHUB_EVENT_NAME
@@ -527,7 +534,7 @@ runs:
             if [[ "$INPUT_DOWNLOAD_DATABASES" == "true" ]]; then
               cmd_args+=(--download-databases)
             fi
-            if [[ -n "${INPUT_FAIL_ON:-}" && "$INPUT_FAIL_ON" != "findings" && "$INPUT_FAIL_ON" != "never" ]]; then
+            if [[ -n "${INPUT_FAIL_ON:-}" ]]; then
               cmd_args+=(--fail-on "$INPUT_FAIL_ON")
             fi
             set +e
@@ -535,25 +542,27 @@ runs:
             rc=$?
             set -e
             scan_code="$rc"
-            if [[ "$rc" -eq 1 && "$INPUT_FAIL_ON" == "never" ]]; then
-              rc=0
-            fi
             if [[ "$rc" -ne 0 ]]; then
               printf 'submitted-lockfiles=%s\nscan-exit-code=%s\n' "$submitted" "$scan_code" >> "$GITHUB_OUTPUT"
-              if [[ -s "$scratch_dir/summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-                cat "$scratch_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
-              fi
               exit "$rc"
             fi
             ;;
 
+          secrets)
+            cmd_args=(secrets check)
+            if [[ -n "${PATCHTRAIL_API_KEY:-}" ]]; then
+              cmd_args+=(--server "$INPUT_SERVER")
+              if [[ -n "$INPUT_TEAM" ]]; then
+                cmd_args+=(--team "$INPUT_TEAM")
+              fi
+            fi
+            invoke_patchtrail "${cmd_args[@]}"
+            ;;
+
           *)
-            echo "::error::Unsupported mode '$mode'. Expected auto, ci, lockfiles, sbom, image, or scan." >&2
+            echo "::error::Unsupported mode '$mode'. Expected auto, ci, lockfiles, sbom, image, scan, or secrets." >&2
             exit 1
             ;;
         esac
 
         printf 'submitted-lockfiles=%s\nscan-exit-code=%s\n' "$submitted" "$scan_code" >> "$GITHUB_OUTPUT"
-        if [[ -s "$scratch_dir/summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-          cat "$scratch_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
-        fi
